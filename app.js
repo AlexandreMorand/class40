@@ -239,8 +239,61 @@ function ptDays(dateStr){ var d=new Date(dateStr); if(isNaN(d)) return null; var
 function ptScores(){ try{ return JSON.parse(localStorage.getItem('c40-pt-v1')||'{}'); }catch(e){ return {}; } }
 function ptScore(id){ var s=ptScores()[id] || null; if(s) s.stale=(s.revision||1)!==((ptItem(id)||{}).revision||1); return s; }
 function ptSaveScore(id, ok, total){ var s=ptScores(), o=s[id]||{}; s[id]={ok:ok,total:total,ts:Date.now(),revision:(ptItem(id)||{}).revision||1,best:Math.max(o.best||0,ok),n:(o.n||0)+1,hist:((o.hist||[]).concat([{ok:ok,total:total,ts:Date.now()}])).slice(-12)}; try{ localStorage.setItem('c40-pt-v1', JSON.stringify(s)); }catch(e){} }
+/* ---- Reponses ecrites : enregistrement, envoi pour correction, corrections recues ---- */
+function ansAll(){ try{ return JSON.parse(localStorage.getItem('c40-ans-v1')||'{}'); }catch(e){ return {}; } }
+function ansGet(id,i){ return ansAll()[id+'#'+i]||{}; }
+function ansSet(id,i,patch){ var a=ansAll(), k=id+'#'+i, o=a[k]||{}; for(var p in patch) o[p]=patch[p]; a[k]=o; try{ localStorage.setItem('c40-ans-v1',JSON.stringify(a)); }catch(e){} }
+function ansSave(oi,val){ if(!ptb||ptb.noSave) return; var cur=ansGet(ptb.itemId,oi); if((cur.text||'')===val) return; ansSet(ptb.itemId,oi,{text:val,ts:Date.now()}); }
+var CORR=null;
+function corrLoad(cb){ try{ fetch('corrections.json?t='+Date.now(),{cache:'no-store'}).then(function(r){ return r.ok?r.json():null; }).then(function(j){ CORR=j||{items:[]}; if(cb) cb(); }).catch(function(){ if(!CORR) CORR={items:[]}; if(cb) cb(); }); }catch(e){ if(!CORR) CORR={items:[]}; } }
+function corrFor(id,i){ var best=null; ((CORR&&CORR.items)||[]).forEach(function(c){ if(c.item===id&&c.q===i&&(!best||c.ts>=best.ts)) best=c; }); return best; }
+function ansFmt(t){ var d=new Date(t); function z(n){ return (n<10?'0':'')+n; } return z(d.getDate())+'/'+z(d.getMonth()+1)+' a '+z(d.getHours())+'h'+z(d.getMinutes()); }
+function ansState(id,i){
+  var a=ansGet(id,i), c=corrFor(id,i);
+  if(!a.text) return c ? 'graded-old' : 'none';
+  if(c && c.ts===a.ts) return 'graded';
+  if(a.sent===a.ts) return 'sent';
+  return c ? 'graded-old' : 'saved';
+}
+function ansPanel(id,i){
+  var a=ansGet(id,i), st=ansState(id,i), c=corrFor(id,i), h='<div class="pt-send" style="margin-top:12px">';
+  if(st==='none') return '';
+  if(st==='saved') h+='<button class="cta pri" data-act="anssend" data-i="'+i+'">Envoyer pour correction</button><span style="font-size:12px;color:var(--muted);margin-left:10px">Ta rédaction est enregistrée sur cet appareil. L&#39;envoi ouvre GitHub avec ta réponse déjà remplie, il reste un clic sur Submit new issue.</span>';
+  if(st==='sent') h+='<span class="pt-badge soft">Envoyée le '+ansFmt(a.sentAt||a.ts)+', correction en attente</span> <button class="cta line" style="padding:6px 12px;font-size:12px;margin-left:8px" data-act="anssend" data-i="'+i+'">Renvoyer</button>';
+  if(st==='graded-old'&&a.text) h+='<span style="font-size:12.5px;color:var(--muted)">Ta rédaction a changé depuis la dernière correction.</span> <button class="cta pri" style="padding:7px 14px;font-size:12.5px;margin-left:8px" data-act="anssend" data-i="'+i+'">Envoyer la nouvelle version</button>';
+  if(c){
+    var pct=c.max?c.score/c.max:0, col=pct>=.7?'#1f9d63':pct>=.5?'#c98a00':'#d14343';
+    h+='<div class="expl" style="margin-top:12px;border-left:4px solid '+col+'"><b>Correction de ta réponse'+(st==='graded-old'?' (version précédente)':'')+'</b> &middot; <span style="font-weight:800;color:'+col+'">'+esc(String(c.score))+' / '+esc(String(c.max))+'</span><div class="md" style="margin-top:8px">'+mdLite(c.feedback||'')+'</div></div>';
+  }
+  return h+'</div>';
+}
+function ansSend(i){
+  if(!ptb) return; var it=ptb.item, o=it.open[i], a=ansGet(ptb.itemId,i); if(!a.text) return;
+  var id=ptb.itemId+'#'+i+'@'+a.ts;
+  var head='c40-answer\nid='+id+'\nitem='+it.title+'\nquestion='+o.title+'\n\nReponse\n\n';
+  var full=head+a.text;
+  var title='Correction demandee '+id;
+  var base='https://github.com/AlexandreMorand/class40/issues/new?title='+encodeURIComponent(title)+'&body=';
+  var url=base+encodeURIComponent(full), note='';
+  if(url.length>7000){ url=base+encodeURIComponent(head+'(ta reponse est dans le presse-papiers, colle-la ici)'); note='long'; }
+  try{ if(navigator.clipboard) navigator.clipboard.writeText(full); }catch(e){}
+  ansSet(ptb.itemId,i,{sent:a.ts,sentAt:Date.now(),sid:id});
+  window.open(url,'_blank');
+  render();
+}
+function ptAnsSummary(it){
+  if(!it.open||!it.open.length) return '';
+  var rows='', any=false;
+  it.open.forEach(function(o,i){ var st=ansState(it.id,i); if(st==='none') return; any=true; var c=corrFor(it.id,i);
+    var lab={saved:'enregistrée',sent:'envoyée, en attente',graded:'corrigée',  'graded-old':'corrigée (ancienne version)'}[st];
+    rows+='<div style="font-size:12.5px;margin:4px 0"><b>'+esc(o.title.split(' · ')[0])+'</b> &middot; '+lab+(c?' &middot; <b>'+esc(String(c.score))+' / '+esc(String(c.max))+'</b>':'')+'</div>'; });
+  if(!any) return '';
+  return '<div class="expl" style="margin:0 0 16px"><b>Tes réponses sur cet exercice</b><div style="margin-top:6px">'+rows+'</div><button class="cta line" style="margin-top:8px;padding:7px 14px;font-size:12.5px" data-act="ptreview">Voir mes réponses et corrections</button></div>';
+}
+function ptReview(){ var id=(ptb&&ptb.itemId); var it=ptItem(id); if(!it) return; ptb={itemId:id,item:it,idx:0,phase:'done',ans:{},texts:{},score:{ok:0,total:0},review:true};
+  it.open.forEach(function(o,i){ var t=ansGet(id,i).text; if(t) ptb.texts[i]=t; }); corrLoad(function(){ if(ptb&&ptb.phase==='done') render(); }); render(); }
 function ptTotal(){ return ptb ? ptb.item.mcq.length + ptb.item.open.length : 0; }
-function ptStart(id){ var it=ptItem(id); if(!it||it.type!=='blanc') return; ptb={itemId:id, item:it, idx:0, phase:'run', ans:{}, texts:{}, t0:Date.now()}; render(); }
+function ptStart(id){ var it=ptItem(id); if(!it||it.type!=='blanc') return; ptb={itemId:id, item:it, idx:0, phase:'run', ans:{}, texts:{}, t0:Date.now()}; (it.open||[]).forEach(function(o,i){ var t=ansGet(id,i).text; if(t) ptb.texts[i]=t; }); render(); }
 function ptShuf(a){ a=a.slice(); for(var i=a.length-1;i>0;i--){ var j=Math.floor(Math.random()*(i+1)), t=a[i]; a[i]=a[j]; a[j]=t; } return a; }
 /* ---- Blancs generes pour tous les cours ---- */
 var PT_BLOCKS={b1:{t:'Cadre et etats financiers',s:[1,2,3,4]},b2:{t:'Instruments financiers',s:[5,6,7,8]},b3:{t:'Actifs, depreciation, provisions',s:[9,10,11,12,13,14]}};
@@ -303,16 +356,16 @@ function ptRetryWrong(){ if(!ptb) return; var bad=ptb.item.mcq.filter(function(q
 function ptFmtT(s){ var n=s<0, a=Math.abs(s), m=Math.floor(a/60), r=a%60; return (n?'+':'')+(m<10?'0':'')+m+':'+(r<10?'0':'')+r; }
 setInterval(function(){ var el=document.getElementById('ptTimer'); if(!el||!ptb||ptb.phase!=='run'||!ptb.t0) return; var left=Math.round((ptb.item.duration||45)*60-(Date.now()-ptb.t0)/1000); el.textContent=ptFmtT(left); el.className='pt-timer'+(left<0?' late':left<300?' low':''); },1000);
 function ptAnswer(i){ if(!ptb||ptb.phase!=='run') return; if(ptb.idx>=ptb.item.mcq.length) return; ptb.ans[ptb.idx]=i; render(); }
-function ptCapture(){ var ta=document.getElementById('ptTa'); if(ta&&ptb&&ptb.phase==='run'&&ptb.idx>=ptb.item.mcq.length){ ptb.texts[ptb.idx-ptb.item.mcq.length]=ta.value; } }
+function ptCapture(){ var ta=document.getElementById('ptTa'); if(ta&&ptb&&ptb.phase==='run'&&ptb.idx>=ptb.item.mcq.length){ ptb.texts[ptb.idx-ptb.item.mcq.length]=ta.value; ansSave(ptb.idx-ptb.item.mcq.length, ta.value); } }
 function ptCaptureErrors(){
   var c=String(ptb.itemId).slice(0,2); if(['cr','da','fm','cg'].indexOf(c)<0) c='cr'; var n=0;
   ptb.item.mcq.forEach(function(q,i){ var k='p:'+errHash(q.q), mine=ptb.ans[i];
     if(mine===q.correct) errRight(k); else { errAdd({k:k,src:'pt',course:c,session:String(q.session||''),topic:ptb.item.title,q:q.q,choices:q.choices,correct:q.correct,expl:q.expl||'',choice:mine==null?null:mine}); n++; } });
   return n;
 }
-function ptFinish(){ if(!ptb) return; ptCapture(); var ok=0; ptb.item.mcq.forEach(function(q,i){ if(ptb.ans[i]===q.correct) ok++; }); ptb.score={ok:ok, total:ptb.item.mcq.length}; ptb.errAdded=ptCaptureErrors(); ptb.phase='done'; if(!ptb.noSave) ptSaveScore(ptb.itemId, ok, ptb.item.mcq.length); render(); }
+function ptFinish(){ if(!ptb) return; ptCapture(); var ok=0; ptb.item.mcq.forEach(function(q,i){ if(ptb.ans[i]===q.correct) ok++; }); ptb.score={ok:ok, total:ptb.item.mcq.length}; ptb.errAdded=ptCaptureErrors(); ptb.phase='done'; if(!ptb.noSave) ptSaveScore(ptb.itemId, ok, ptb.item.mcq.length); corrLoad(function(){ if(ptb&&ptb.phase==='done') render(); }); render(); }
 document.addEventListener('input', function(e){ if(e.target&&e.target.id==='errNote'&&errp){ var ee=errs()[errp.queue[errp.idx]]; if(ee){ ee.note=e.target.value; save(); } return; }
-  if(e.target&&e.target.id==='ptTa'&&ptb&&ptb.phase==='run'&&ptb.idx>=ptb.item.mcq.length){ ptb.texts[ptb.idx-ptb.item.mcq.length]=e.target.value; } });
+  if(e.target&&e.target.id==='ptTa'&&ptb&&ptb.phase==='run'&&ptb.idx>=ptb.item.mcq.length){ ptb.texts[ptb.idx-ptb.item.mcq.length]=e.target.value; ansSave(ptb.idx-ptb.item.mcq.length, e.target.value); } });
 function vPartiels(){
   var html = '<div class="page-h">Partiels</div><div class="page-sub">Must know et partiels blancs au format officiel, du plus proche au plus lointain.</div>';
   ptExams().forEach(function(ex){
@@ -357,7 +410,7 @@ function vPtBlanc(it){
       + '<div>'+IC.data+'<span>'+esc(it.materialNote||'Closed book · calculatrice scientifique · corrige detaille devoile a la fin')+'</span></div>'
       + '</div><p style="font-size:13px;color:var(--muted);font-weight:600;margin-bottom:18px">'+esc(it.intro)+'</p>'
       + (it.links&&it.links.length ? '<div style="display:flex;flex-wrap:wrap;gap:12px;margin-bottom:18px">'+it.links.map(function(l){return '<a class="cta line" href="'+esc(l.url)+'" download>'+esc(l.label)+'</a>';}).join('')+'</div>' : '')
-      + '<button class="cta pri" data-act="ptstart" data-id="'+it.id+'">Commencer le partiel blanc</button></div>';
+      + ptAnsSummary(it) + '<button class="cta pri" data-act="ptstart" data-id="'+it.id+'">Commencer le partiel blanc</button></div>';
   }
   if(ptb.phase==='done'){
     var h = back + '<div class="page-h">'+esc(it.title)+' &middot; corrige</div>'
@@ -383,7 +436,7 @@ function vPtBlanc(it){
       var txt = (ptb.texts[i]||'').trim();
       h += '<div class="qcard" style="margin-bottom:14px"><div class="qmeta"><span>'+esc(o.title)+'</span></div>'
         + '<div class="md" style="margin-bottom:14px">'+mdLite(o.body)+'</div>'
-        + '<div class="pt-your"><b>Ta redaction</b>'+(txt ? esc(txt) : '<i>Non redige</i>')+'</div>'
+        + '<div class="pt-your"><b>Ta redaction</b>'+(txt ? esc(txt) : '<i>Non redige</i>')+'</div>'+ansPanel(ptb.itemId,i)
         + '<div class="expl" style="margin-top:12px"><b>Solution detaillee :</b><div class="md" style="margin-top:8px">'+mdLite(o.solution)+'</div></div></div>';
     });
     h += '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:4px"><button class="cta pri" data-act="ptretry">'+(ptb.gen?'Refaire ce blanc':'Refaire ce partiel blanc')+'</button>'+(ptb.score&&ptb.score.ok<ptb.score.total?'<button class="cta" data-act="ptwrong">Refaire mes '+(ptb.score.total-ptb.score.ok)+' erreur'+(ptb.score.total-ptb.score.ok>1?'s':'')+'</button>':'')+(ptb.gen?'<button class="cta" data-act="ptgen" data-c="'+(ptb.genC||'cr')+'" data-k="'+ptb.gen+'">Nouveau blanc</button>':'')+'<button class="cta line" data-go="#/pt">Retour aux partiels</button></div>';
@@ -1975,6 +2028,8 @@ document.addEventListener('click', function(e){
     if(act==='fcagain'){ fcMark('again'); return; }
     if(act==='fcretry'){ startFc(fc.cid, fc.n); render(); return; }
     if(act==='ptstart'){ ptStart(a.getAttribute('data-id')); return; }
+    if(act==='anssend'){ ansSend(parseInt(a.getAttribute('data-i'),10)); return; }
+    if(act==='ptreview'){ ptReview(); return; }
     if(act==='ptans'){ ptAnswer(parseInt(a.getAttribute('data-i'),10)); return; }
     if(act==='ptnext'){ if(ptb&&ptb.idx<ptTotal()-1){ptb.idx++;render();} return; }
     if(act==='ptprev'){ if(ptb&&ptb.idx>0){ptb.idx--;render();} return; }
@@ -2019,5 +2074,6 @@ if('serviceWorker' in navigator){
   window.addEventListener('load', function(){ navigator.serviceWorker.register('sw.js').catch(function(){}); });
 }
 
+setTimeout(function(){ corrLoad(function(){ if(/^#\/pt\//.test(location.hash)) render(); }); },700);
 render();
 })();
